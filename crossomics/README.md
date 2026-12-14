@@ -2,7 +2,7 @@
 Pathway-level integration of transcriptomic, metabolomic, and lipidomic analyses of adult female zebrafish liver following developmental exposure to combined climate stressors and PFOS.
 
 ## Files
-- `.Qmd` — Analysis source code
+- `.Rmd` — Analysis source code
 - `.html` — Rendered analysis with all results
 - `.csv`files — Input files for metabolomic and lipidomic pathways.
 
