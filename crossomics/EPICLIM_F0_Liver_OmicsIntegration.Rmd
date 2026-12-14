@@ -1,0 +1,872 @@
+---
+title: "EPICLIM_F0_Liver_OmicsIntegration"
+author: "Baptiste Ducarme"
+date: "2026-03-26"
+output:  
+  html_document:
+    code_folding: show       # Montre le code dans le document
+    number_sections: true    # Ajout table des matières 
+    toc: true                # Table des matiere 
+    toc_float: true          # Table des matières flottante
+editor_options: 
+  chunk_output_type: inline
+---
+
+# Overview of the analysis pipeline
+
+A complete biological process is always accompanied by various regulatory mechanisms or chain reactions, therefore, no single data type can capture the full complexity of all factors relevant to understanding a complex phenomenon [Jiang et al., 2025](https://doi.org/10.1186/s13040-025-00442-z){.uri}.
+
+Therefore, to identify key molecular drivers from the metabolomics and lipidomics datasets (coming from the same samples), feature-level multi-omics integration was performed using the Data Integration Analysis for Biomarker discovery using Latent variable approaches for Omics studies (DIABLO) implemented in the mixOmics R package (v 6.31.4; Singh et al 2019). This model, based on Multiblock (s)PLS-DA aims to identify which cross-omics feature patterns best discriminate the treatment exposure, while still agreeing across blocks.   
+
+Before running mixOmics, the data need to be pre-processed. In our case, similar pipeline was used for both metabolomics and lipidomics pre-processing. Based on our previous single-omics analyses, a filtering step retaining features present in at least three samples per condition was applied. To address the few missing values, k-nearest neighbor (KNN) imputation was performed, followed by log2 transformation and Pareto scaling to stabilize variance and approximate a normal distribution.  
+
+According to the cross-correlations between components associated to each data set, calculated by PLS, the design matrix was tuned toward maximizing feature correlations (0.8). A second model balancing classification and correlation (0.5), and a third model biased toward classification performance (0.1), were subsequentially tested. To choose the number of components, each model was fit with 5 components, performances were tested using 10 M-fold validation repeated 10 times. 
+
+# Working environment
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE)
+```
+
+```{r Prepare the working environment, include=FALSE}
+rm(list = ls()) # clean the global environment, good coding practice 
+```
+
+## Package
+
+```{r package}
+library("readxl") # open data
+library("tidyverse") # includes ggplot2, for data visualisation. dplyr (code in pipe), for data manipulation.
+library("ggplot2") # for graph
+library("rstatix") # Analyse stat
+library("gridExtra") # For graph alignment
+library("ggpubr")# for stat link with ggplot
+library("lubridate") #for timpoint analysis
+library("multcomp")# stat and letter
+library('AER')# stat and letter
+library("stringr")
+library("ggExtra") # PCA ggplot
+library("RColorBrewer") # for a colourful plot
+library("ggrepel") # for nice annotations
+R.version
+```
+
+# Import
+
+## Metabolomics
+
+### Data
+
+```{r, include=FALSE}
+counts_Neg <- read_excel("Epilcilm_F0_Liver_Omics_integration.xlsx",sheet = "NormData_Neg")
+```
+
+```{r}
+count_Neg<-as.matrix(counts_Neg)
+head(counts_Neg, 2) 
+
+# Convert to matrix
+counts_matrix_Neg <- as.matrix(counts_Neg) 
+
+# metabolite matrix with the first column as name
+metabolite_names <- counts_Neg[[1]] 
+counts_matrix_Neg <- as.matrix(counts_Neg[,-1]) 
+counts_matrix_Neg <- matrix(as.numeric(counts_matrix_Neg), nrow = nrow(counts_matrix_Neg))
+rownames(counts_matrix_Neg) <- metabolite_names
+colnames(counts_matrix_Neg) <- colnames(counts_Neg)[-1] 
+dim(counts_matrix_Neg)
+```
+
+### MetaData
+
+```{r, include=FALSE}
+metadata_Neg<-read_excel("Epilcilm_F0_Liver_Omics_integration.xlsx",sheet = "Metadata_Neg")
+```
+
+```{r}
+levels(metadata_Neg$Condition)
+head(metadata_Neg)
+colnames(metadata_Neg)
+
+metadata_Neg$name <- factor(metadata_Neg$name)
+metadata_Neg$Condition <- factor(metadata_Neg$Condition)
+metadata_Neg$Exposure <- factor(metadata_Neg$Exposure)
+metadata_Neg$Sex <- factor(metadata_Neg$Sex)
+metadata_Neg$Fish_nb <- factor(metadata_Neg$Fish_nb)
+
+library("tibble")
+metadata_Neg <- column_to_rownames(metadata_Neg, var = "name")
+metadata_Neg <- metadata_Neg[colnames(counts_matrix_Neg), ]
+
+# confirm alignment
+all(rownames(metadata_Neg) == colnames(counts_matrix_Neg))
+
+# remove pooled samples
+metadata_Neg <- metadata_Neg[metadata_Neg$Sex != "Pooled", ]
+# remove pooled columns
+counts_matrix_Neg <- counts_matrix_Neg[, rownames(metadata_Neg)]
+```
+
+### Pre-processing
+
+```{r}
+# Filtration
+# Convert to long format
+long_data <- as.data.frame(counts_matrix_Neg) %>%
+  rownames_to_column("Compound") %>%
+  pivot_longer(
+    cols = -Compound,
+    names_to = "Sample",
+    values_to = "Value")
+
+# add metadata
+long_data <- long_data %>%
+  left_join(metadata_Neg %>%rownames_to_column("Sample"), by = "Sample")
+
+# Count the number of valid replicate per compound, Condition and Sex
+valid_counts <- long_data %>%
+  group_by(Compound, Condition, Sex) %>%
+  summarise(n_valid = sum(!is.na(Value)), .groups = "drop")
+
+# List of valid compound (at least 3 valids replicated per condition and sex)
+compound_to_keep <- valid_counts %>%
+  group_by(Compound) %>%
+  summarise(all_groups_ok = all(n_valid >= 3)) %>%
+  filter(all_groups_ok) %>%
+  pull(Compound)
+
+# Keep only the valid sample
+counts_matrix_Neg <- counts_matrix_Neg[rownames(counts_matrix_Neg) %in% compound_to_keep, ]
+```
+
+```{r}
+# KNN imputation
+library("impute")
+imputed_Neg <- impute.knn(as.matrix(counts_matrix_Neg))$data
+dim(imputed_Neg)
+```
+
+```{r}
+# Log2 transformation + pseudocount
+log_counts_Neg <- log2(imputed_Neg + 1e-9)
+```
+
+```{r}
+# Pareto scaling
+library("IMIFA")
+centred_counts_Neg<-pareto_scale(log_counts_Neg,centering = TRUE)
+```
+
+## Lipidomics
+
+### Data
+
+```{r, include=FALSE}
+counts_Pos <- read_excel("Epilcilm_F0_Liver_Omics_integration.xlsx",sheet = "NormData_Pos")
+```
+
+```{r}
+count<-as.matrix(counts_Pos)
+head(counts_Pos, 2) 
+
+# Convert to matrix
+counts_matrix_Pos <- as.matrix(counts_Pos) 
+
+# lipids matrix with the first column as name
+lipids_names <- counts_Pos[[1]] 
+counts_matrix_Pos <- as.matrix(counts_Pos[,-1]) 
+counts_matrix_Pos <- matrix(as.numeric(counts_matrix_Pos), nrow = nrow(counts_matrix_Pos))
+rownames(counts_matrix_Pos) <- lipids_names
+colnames(counts_matrix_Pos) <- colnames(counts_Pos)[-1] 
+dim(counts_matrix_Pos)
+```
+
+### MetaData
+
+```{r, include=FALSE}
+metadata_Pos<-read_excel("Epilcilm_F0_Liver_Omics_integration.xlsx",sheet = "Metadata_Pos")
+```
+
+```{r}
+levels(metadata_Pos$Condition)
+head(metadata_Pos)
+colnames(metadata_Pos)
+
+metadata_Pos$name <- factor(metadata_Pos$name)
+metadata_Pos$Condition <- factor(metadata_Pos$Condition)
+metadata_Pos$Exposure <- factor(metadata_Pos$Exposure)
+metadata_Pos$Sex <- factor(metadata_Pos$Sex)
+metadata_Pos$Fish_nb <- factor(metadata_Pos$Fish_nb)
+
+library("tibble")
+metadata_Pos <- column_to_rownames(metadata_Pos, var = "name")
+metadata_Pos <- metadata_Pos[colnames(counts_matrix_Pos), ]
+
+# confirm alignment
+all(rownames(metadata_Pos) == colnames(counts_matrix_Pos))
+
+# remove pooled samples
+metadata_Pos <- metadata_Pos[metadata_Pos$Sex != "Pooled", ]
+# remove pooled columns
+counts_matrix_Pos <- counts_matrix_Pos[, rownames(metadata_Pos)]
+```
+
+### Pre-processing
+
+```{r}
+# Filtration
+# Convert to long format
+long_data <- as.data.frame(counts_matrix_Pos) %>%
+  rownames_to_column("Compound") %>%
+  pivot_longer(
+    cols = -Compound,
+    names_to = "Sample",
+    values_to = "Value")
+
+# add metadata
+long_data <- long_data %>%
+  left_join(metadata_Pos %>%rownames_to_column("Sample"), by = "Sample")
+
+# Count the number of valid replicate per compound, Condition and Sex
+valid_counts <- long_data %>%
+  group_by(Compound, Condition, Sex) %>%
+  summarise(n_valid = sum(!is.na(Value)), .groups = "drop")
+
+# List of valid compound (at least 3 valids replicated per condition and sex)
+compound_to_keep <- valid_counts %>%
+  group_by(Compound) %>%
+  summarise(all_groups_ok = all(n_valid >= 3)) %>%
+  filter(all_groups_ok) %>%
+  pull(Compound)
+
+# Keep only the valid sample
+counts_matrix_Pos <- counts_matrix_Pos[rownames(counts_matrix_Pos) %in% compound_to_keep, ]
+
+dim(counts_matrix_Pos)
+```
+
+```{r}
+# KNN imputation
+library("impute")
+imputed_Pos <- impute.knn(as.matrix(counts_matrix_Pos))$data
+```
+
+```{r}
+# Log2 transformation + pseudocount
+log_counts_Pos <- log2(imputed_Pos + 1e-9)
+```
+
+```{r}
+# Pareto scaling
+library("IMIFA")
+centred_counts_pos<-pareto_scale(log_counts_Pos,centering = TRUE)
+```
+
+# Mix Omics
+
+[MixOmic Vignette](https://mixomicsteam.github.io/mixOmics-Vignette/id_06.html)
+
+[Identification of the data:](https://mixomics.org/getting-started/selecting-your-method/)\
+Multiple modalities (lipidomics and metabolomics) -\> N-integration methods\
+Analysis with an 8-condition variable -\> [supervised model](https://mixomics.org/faq/glossary/)\
+Categorical variable -\> classification problem
+
+Thus, for supervised N-integration, the `Data Integration Analysis for Biomarker discovery using Latent variable approaches for Omics studies (DIABLO) model` should be appropriate. The method is based on Projection to Latent Structures (PLS) [Singh et all. 2019](https://pmc.ncbi.nlm.nih.gov/articles/PMC6735831/). 
+
+```{r}
+library("mixOmics")
+
+# NB the norm data should have the same size, thus put sample on row and feature on column
+# Samples should be represented in rows in the data matrices and match the same samples across omics datasets
+X <- list(metabolite = t(centred_counts_Neg), 
+          lipids = t(centred_counts_pos))
+
+# Outcome, metadata_Neg and metadata_Pos (without polled sample), are similar 
+identical(names(metadata_Neg), names(metadata_Pos))
+metadata<-metadata_Neg
+
+Y <- metadata$Condition
+summary(Y)
+```
+
+## N-inteagration
+
+N-Integration is the framework of having multiple datasets which measure different aspects of the same samples. Here we have metabolomics and lipidomics coming from the same set of samples. N-integrative methods are built to use the information in all two of these dataframes simultaenously. The DIABLO model aims to identify which cross-omics feature patterns best separate the groups, while still agreeing across blocks [Troels Holger Vaaben GitHub](https://github.com/Trhova/Multi-omics)
+
+### Design matrix
+
+Analytical aims: a compromise needs to be achieved between classification and prediction performance, and the extraction of the correlation structure across the datasets:  
+- A full design with weights equal to 1 favors the extraction of the correlation structure, but at the expense of classification accuracy.  
+- A design with smaller weights leads to a more predictive signature.  
+- Data-driven option.    
+
+Here, the choice of the design was based on the data structure (Data-driven option), by assessing the the cross-correlations  between components associated to each data set, using a PLS regression analysis. 
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+  
+The results showed that the data are highly correlated, indicating that a design with weights of approximately 0.8–0.9 should be appropriate.
+
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+```
+
+### Number of components.  
+
+To assess the global performance of the model and choose the number of components, the block.plsda model were first fit without variable selection. To obtain the performance of the model with respect to the different prediction distances, the cross validation were repeated 10 times for up to 5 components using our specified design matrix.  
+
+N.b. in the performance assessment, the Balanced Error Rate (BER) is calculated as the average proportion of incorrectly classified samples across classes, weighted by the number of samples in each class. BER is less biased towards majority classes during evaluation and is therefore better suited to unbalanced data. In our case, the BER and overall misclassification error rate (ER), are similar, as our data is balanced.  
+
+```{r}
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga, overlay = "measure")
+```
+
+[**Warning: high error rate (0.9000 - 0.96000)**]{.underline}: almost complete miss classification.   
+Try with a design with smaller weights to have a more predictive signature.  
+
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+The classification error rate seems to increases with the addition of components. Meaning that more noise enter with the addition of components and decrease classification ability. Data may not be amenable for classification ? [github](https://github.com/mixOmicsTeam/mixOmics/issues/28) 
+
+The model have difficulties to extract discriminating structure associated with outcome y (i.e. treatment). Its align with the single omcis analysis, where data are poorly separated on PCA.   
+
+```{r}
+#  Number of variables to select
+set.seed(123) # for reproducibility
+test.keepX <- list(metabolite = c(5:9, seq(10, 25, 5)),
+                   lipids = c(5:9, seq(10, 25, 5)))
+
+tune.diablo.tcga <- tune.block.splsda(X, Y, ncomp = 2, 
+                              test.keepX = test.keepX, design = design,
+                              validation = 'Mfold', folds = 10, nrepeat = 1, 
+                              BPPARAM = BiocParallel::SnowParam(workers = 2),
+                              dist = "centroids.dist")
+
+list.keepX <- tune.diablo.tcga$choice.keepX
+```
+
+```{r}
+# Final model
+diablo.tcga <- block.splsda(X, Y, ncomp = 2,  keepX = list.keepX, design = design)
+```
+
+```{r}
+plotDiablo(diablo.tcga, ncomp = 1)
+```
+
+Diagnostic plot from multiblock sPLS-DA. Samples are represented based on the specified component (here ncomp = 1) for each data set. Samples are coloured by treatment and 95% confidence ellipse plots are represented. The bottom left numbers indicate the correlation coefficients between the first components from each data set.  
+
+Therefore:   
+- there is strong correlations between metabolites and lipids data.  
+- but no strong global metabo/lipido signature discriminates the outcome (weak association with the experimental conditions).   
+
+Option:  
+- Data are too noisy to discriminate further (5026 + 969 features).    [mixomics](https://mixomics-users.discourse.group/t/pls-da-classification-error-rate/254/2).   
+- Numerous group (2sex x 8 condition) ->  reduce the number of groups (run analysis on male and female separately).   
+- Model overfitting? [mixomics](https://mixomics-users.discourse.group/t/help-understanding-high-error-rate-using-pls-da/46/4)   
+- The phenotype difference between condition is not strong enoutgh to allow discrimination.  
+
+## Female only 
+
+```{r}
+# remove pooled samples
+metadata_Female <- metadata[metadata$Sex != "Male", ]
+# remove pooled columns
+centred_counts_Neg_Female <- centred_counts_Neg[, rownames(metadata_Female)]
+centred_counts_pos_Female <- centred_counts_pos[, rownames(metadata_Female)]
+
+library("mixOmics")
+
+# Extract training data and name each data frame
+# Store as list 
+# NB the normdata should have the same size, thus put sample on row and feature on column
+X <- list(metabolite = t(centred_counts_Neg_Female), 
+          lipids = t(centred_counts_pos_Female))
+
+Y <- metadata_Female$Condition
+summary(Y)
+```
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+
+### Bias toward correlation.  
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+    
+Same issue (classification error)    
+
+### Balance of classification and correlation  
+```{r}
+design <- matrix(0.5, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+    
+Same issue (classification error)    
+
+### Biased toward classification performance   
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+Same issue (classification error)   
+
+## Male only 
+
+```{r}
+# remove pooled samples
+metadata_Male <- metadata[metadata$Sex != "Female", ]
+# remove pooled columns
+centred_counts_Neg_Male <- centred_counts_Neg[, rownames(metadata_Male)]
+centred_counts_pos_Male <- centred_counts_pos[, rownames(metadata_Male)]
+
+library("mixOmics")
+
+# Extract training data and name each data frame
+# Store as list 
+# NB the normdata should have the same size, thus put sample on row and feature on column
+X <- list(metabolite = t(centred_counts_Neg_Male), 
+          lipids = t(centred_counts_pos_Male))
+
+Y <- metadata_Male$Condition
+summary(Y)
+```
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+
+### Bias toward correlation.  
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+Same issue (classification error)    
+
+### Balance of classification and correlation  
+```{r}
+design <- matrix(0.5, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+Same issue (classification error)    
+
+### Biased toward classification performance   
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+    
+Same issue (classification error)    
+
+Still high classification error even after splitting the analysis bt sex. Thus sex is not the main confounder masking the signal (Could be interesting to test the "exposure").  
+
+# Test on exposure
+
+## All (Male + female)
+```{r}
+# remove pooled samples
+metadata
+
+# Store as list 
+# NB the normdata should have the same size, thus put sample on row and feature on column
+X <- list(metabolite = t(centred_counts_Neg), 
+          lipids = t(centred_counts_pos))
+
+Y <- metadata$Exposure
+summary(Y)
+```
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+
+#### Bias toward correlation.  
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+DIABLO analysis on Exposure (bacth), substantially improve the classification error rate.   
+
+#### Balance of classification and correlation  
+```{r}
+design <- matrix(0.5, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+DIABLO analysis on Exposure (bacth), substantially improve the classification error rate.   
+
+#### Biased toward classification performance   
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+DIABLO analysis on Exposure (bacth), substantially improve the classification error rate.   
+
+## Female only 
+
+```{r}
+# remove pooled samples
+metadata_Female <- metadata[metadata$Sex != "Male", ]
+# remove pooled columns
+centred_counts_Neg_Female <- centred_counts_Neg[, rownames(metadata_Female)]
+centred_counts_pos_Female <- centred_counts_pos[, rownames(metadata_Female)]
+
+library("mixOmics")
+
+# Extract training data and name each data frame
+# Store as list 
+# NB the normdata should have the same size, thus put sample on row and feature on column
+X <- list(metabolite = t(centred_counts_Neg_Female), 
+          lipids = t(centred_counts_pos_Female))
+
+Y <- metadata_Female$Exposure
+summary(Y)
+```
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+
+### Bias toward correlation.  
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+
+### Balance of classification and correlation  
+```{r}
+design <- matrix(0.5, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+    
+
+### Biased toward classification performance   
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+## Male only 
+
+```{r}
+# remove pooled samples
+metadata_Male <- metadata[metadata$Sex != "Female", ]
+# remove pooled columns
+centred_counts_Neg_Male <- centred_counts_Neg[, rownames(metadata_Male)]
+centred_counts_pos_Male <- centred_counts_pos[, rownames(metadata_Male)]
+
+library("mixOmics")
+
+# Extract training data and name each data frame
+# Store as list 
+# NB the normdata should have the same size, thus put sample on row and feature on column
+X <- list(metabolite = t(centred_counts_Neg_Male), 
+          lipids = t(centred_counts_pos_Male))
+
+Y <- metadata_Male$Exposure
+summary(Y)
+```
+
+```{r}
+res1.pls.tcga <- pls(X$metabolite, X$lipids, ncomp = 1)
+cor(res1.pls.tcga$variates$X, res1.pls.tcga$variates$Y)
+```
+
+### Bias toward correlation.  
+```{r}
+design <- matrix(0.8, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+### Balance of classification and correlation  
+```{r}
+design <- matrix(0.5, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+### Biased toward classification performance   
+```{r}
+design <- matrix(0.1, ncol = length(X), nrow = length(X), 
+                dimnames = list(names(X), names(X)))
+
+diag(design) <- 0
+design 
+
+# Number of components
+diablo.tcga <- block.plsda(X, Y, ncomp = 5, design = design)
+perf.diablo.tcga = perf(diablo.tcga, validation = 'Mfold', folds = 10, nrepeat = 10)
+
+# Lists the different types of error rates
+perf.diablo.tcga$error.rate
+perf.diablo.tcga$choice.ncomp$WeightedVote
+
+# Plot of the error rates based on weighted vote
+plot(perf.diablo.tcga,  overlay = "measure")
+```
+
+# Conclusion
+
+Although strong correlations exist between metabolomic and lipidomic datasets, DIABLO fails to identify a multi-omics signature discriminating the experimental conditions. Model performance remains poor even after sex stratification.  In contrast, classification improves substantially when modeling batch effects, indicating that technical variation explains a significant portion of the structured signal in the data. Together, these results suggest that the biological effect induced by the experimental conditions is too weak relative to noise to be captured by integrative methods such as DIABLO.  
+
+
+
+
+
+
+
+
+
+
+
+
+
